@@ -10,11 +10,11 @@ Entry: close at least DIP_BPS below the trailing 13-bar mean, on an uptick,
 while the 60-bar mean is above the 120-bar mean (uptrend). Buys are spaced
 at least BUY_COOLDOWN bars apart, at most MAX_LOTS lots.
 
-Exits (sell everything): a wide +300 bps take-profit on the position's cost,
-a −200 bps stop-loss, a trailing stop (the close falling 150 bps below the
-highest close since entry, which locks in a run before a pullback gives it
-back), a confirmed trend reversal (60-bar mean below the 120-bar mean for 5
-bars running), or a 300-bar time exit.
+Exits (sell everything): a +100 bps take-profit on the position's cost,
+a −200 bps stop-loss, a trend-reversal brake (a strong, confirmed
+downtrend: 60-bar mean well below the 120-bar mean with the close below the
+60-bar mean for 10 bars running), or a 300-bar time exit. The brake is a
+disaster brake, not a routine exit: a bare mean cross whipsaws in chop.
 
 Drought fallbacks: if the bot has not traded at all yet, the entry is
 relaxed in layers as the window runs out, so it never finishes with zero
@@ -44,12 +44,12 @@ DIP_BPS = 8                    # buy when close is >= 8 bps below 13-bar mean
 MEAN_FAST = 13                 # dip reference window
 MEAN_MID = 60                  # trend filter, fast leg
 MEAN_SLOW = 120                # trend filter, slow leg
-TP_BPS = 300                   # take profit on position cost (wide: let winners run)
+TP_BPS = 100                   # take profit on position cost (sell all; near the ladder's mean)
 SL_BPS = -200                  # stop loss on position cost
-TRAIL_BPS = 150                # trailing stop: sell if close falls this far below the peak since entry
-REVERSAL_CONFIRM_BARS = 5      # bars the 60/120 cross must persist before it exits
+REVERSAL_GAP_BPS = 20          # trend-reversal brake: 60-bar mean must sit this far below the 120-bar mean
+REVERSAL_CONFIRM_BARS = 10     # ...and stay there this many bars, with the close below the 60-bar mean
 TIME_EXIT_BARS = 300           # longest hold, in bars
-REVERSAL_MIN_HOLD = 5          # bars before the trend-reversal exit may fire
+REVERSAL_MIN_HOLD = 5          # bars before the trend-reversal brake may fire
 MAX_SLIPPAGE_BPS = 100         # 1% slippage allowance; 1-minute moves rarely reach it
 # Drought fallbacks (no trade yet): (first bar, dip bps, uptick required).
 FALLBACKS = ((360, 5, True), (720, 3, False), (1080, 0, False))
@@ -64,8 +64,7 @@ class Bot:
         self.entry_seq = None     # seq of the first buy of the current position
         self.buys_total = 0       # buys sent over the whole run
         self.last_buy_seq = -10**9
-        self.peak = None          # highest close since entry (trailing-stop anchor)
-        self.reversal_bars = 0    # consecutive bars with 60-bar mean below 120-bar mean
+        self.reversal_bars = 0    # consecutive bars with a strong, confirmed downtrend
 
     def mean(self, n):
         """Integer mean of the last n closes, or None when too few bars."""
@@ -94,7 +93,6 @@ class Bot:
         if pos is None or pos.qty == 0:
             self.n_lots = 0
             self.entry_seq = None
-            self.peak = None
             self.reversal_bars = 0
             return pos
         if self.n_lots == 0:
@@ -145,18 +143,13 @@ class Bot:
         held_bars = state.seq - self.entry_seq
         if held_bars >= TIME_EXIT_BARS:
             return "time-exit"
-        # Trailing stop: the close has fallen TRAIL_BPS below the peak since entry.
-        # This is the fast exit that locks in a run; it reacts to price, not to
-        # lagging means, so it sells before a pullback gives the profit back.
-        close = self.closes[-1]
-        if self.peak is not None and close * 10_000 <= self.peak * (10_000 - TRAIL_BPS):
-            return "trailing-stop"
-        if held_bars >= REVERSAL_MIN_HOLD:
-            mean_mid = self.mean(MEAN_MID)
-            mean_slow = self.mean(MEAN_SLOW)
-            if mean_mid is not None and mean_slow is not None and mean_mid < mean_slow:
-                if self.reversal_bars >= REVERSAL_CONFIRM_BARS:
-                    return "trend-reversal"
+        # Trend-reversal brake: a strong, confirmed downtrend. This is a
+        # disaster brake, not a routine exit: it only fires when the 60-bar
+        # mean sits well below the 120-bar mean, the close is below the
+        # 60-bar mean, and that state has persisted. A bare mean cross
+        # whipsaws in chop and locks in losses, so it must not exit alone.
+        if held_bars >= REVERSAL_MIN_HOLD and self.reversal_bars >= REVERSAL_CONFIRM_BARS:
+            return "trend-reversal"
         return None
 
     def on_batch(self, state, batch):
@@ -179,14 +172,21 @@ class Bot:
         self.closes.append(int(bar["c"]))
         pos = self.reconcile(state)
 
-        # Track the trailing-stop anchor and the reversal confirmation while holding.
+        # Track the trend-reversal brake while holding: it counts only bars
+        # where the downtrend is strong (wide mean gap) and the close sits
+        # below the fast mean. A bare cross does not count.
         if pos is not None and pos.qty > 0:
-            close = self.closes[-1]
-            if self.peak is None or close > self.peak:
-                self.peak = close
             mean_mid = self.mean(MEAN_MID)
             mean_slow = self.mean(MEAN_SLOW)
-            if mean_mid is not None and mean_slow is not None and mean_mid < mean_slow:
+            close = self.closes[-1]
+            strong = (
+                mean_mid is not None
+                and mean_slow is not None
+                and mean_mid < mean_slow
+                and (mean_slow - mean_mid) * 10_000 // mean_slow >= REVERSAL_GAP_BPS
+                and close < mean_mid
+            )
+            if strong:
                 self.reversal_bars += 1
             else:
                 self.reversal_bars = 0
@@ -197,7 +197,6 @@ class Bot:
             print(f"seq {state.seq}: exit {reason} qty {pos.qty}", file=sys.stderr)
             self.n_lots = 0
             self.entry_seq = None
-            self.peak = None
             self.reversal_bars = 0
             return [{
                 "side": "sell",
