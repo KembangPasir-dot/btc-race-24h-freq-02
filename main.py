@@ -1,20 +1,26 @@
 """Fresh Echo v2 -- BTC 24h trend-dip bot for btc-race-24h-20261201-1800.
 
 Long-only, one symbol (CBBTC, Coinbase Wrapped BTC vs USDC). The bot buys
-$105 lots on a dip inside an uptrend, and sells the whole position on
-take-profit, stop-loss, a trend reversal, or a time exit. Fewer, bigger
-trades than a scalper: every round trip pays about 26 bps in fees, slippage
-and price impact, so a trade has to catch a move larger than that.
+$105 lots on a dip inside an uptrend and sells each lot on its own
+take-profit, stop-loss, or time exit. Lots are tracked individually from
+the fills the harness reports, so early lots take profit first while later
+lots stay in the trend: a ladder, not an all-or-nothing exit. A full round
+trip pays about 26 bps in fees, slippage and price impact, so each lot's
+take-profit sits above that.
 
-Entry: close at least DIP_BPS below the trailing 13-bar mean, on an uptick,
-while the 60-bar mean is above the 120-bar mean (uptrend). Buys are spaced
-at least BUY_COOLDOWN bars apart, at most MAX_LOTS lots.
+Entry: close at least DIP_BPS below the trailing 13-bar mean, on an
+uptick, while the 60-bar mean is above the 120-bar mean (uptrend). Buys
+are spaced at least BUY_COOLDOWN bars apart, at most MAX_LOTS lots.
 
-Exits (sell everything): a +100 bps take-profit on the position's cost,
-a −200 bps stop-loss, a trend-reversal brake (a strong, confirmed
-downtrend: 60-bar mean well below the 120-bar mean with the close below the
-60-bar mean for 10 bars running), or a 300-bar time exit. The brake is a
-disaster brake, not a routine exit: a bare mean cross whipsaws in chop.
+Per-lot exits: take-profit TP_BASE_BPS + TP_STEP_BPS * lot number (the
+first lot sells first, later lots ride further), stop-loss SL_BPS, or a
+time exit after TIME_EXIT_BARS bars.
+
+Disaster brake: if a strong, confirmed downtrend sets in (60-bar mean well
+below the 120-bar mean, close below the 60-bar mean, for
+REVERSAL_CONFIRM_BARS bars), every remaining lot is sold at once. This is
+a brake for a real trend turn, not a routine exit: a bare mean cross
+whipsaws in chop and must not exit alone.
 
 Drought fallbacks: if the bot has not traded at all yet, the entry is
 relaxed in layers as the window runs out, so it never finishes with zero
@@ -39,31 +45,55 @@ USDC = 1_000_000  # quote units per USDC (capital quote_scale is 6)
 # --- strategy parameters -------------------------------------------------
 LOT_NOTIONAL = 105 * USDC      # $105 per lot
 MAX_LOTS = 9                   # at most $945 deployed, $55 cash buffer
-BUY_COOLDOWN = 5               # bars between buys
+BUY_COOLDOWN = 3               # bars between buys
 DIP_BPS = 8                    # buy when close is >= 8 bps below 13-bar mean
 MEAN_FAST = 13                 # dip reference window
 MEAN_MID = 60                  # trend filter, fast leg
 MEAN_SLOW = 120                # trend filter, slow leg
-TP_BPS = 100                   # take profit on position cost (sell all; near the ladder's mean)
-SL_BPS = -200                  # stop loss on position cost
-REVERSAL_GAP_BPS = 20          # trend-reversal brake: 60-bar mean must sit this far below the 120-bar mean
-REVERSAL_CONFIRM_BARS = 10     # ...and stay there this many bars, with the close below the 60-bar mean
-TIME_EXIT_BARS = 300           # longest hold, in bars
-REVERSAL_MIN_HOLD = 5          # bars before the trend-reversal brake may fire
+TP_BASE_BPS = 50               # first lot's take-profit; later lots add TP_STEP_BPS each
+TP_STEP_BPS = 10
+SL_BPS = -200                  # stop loss, per lot
+TIME_EXIT_BARS = 300           # longest hold per lot, in bars
+REVERSAL_GAP_BPS = 20          # brake: 60-bar mean must sit this far below the 120-bar mean
+REVERSAL_CONFIRM_BARS = 10     # ...and stay there this many bars, close below the 60-bar mean
+REVERSAL_MIN_HOLD = 5          # bars before the brake may fire
 MAX_SLIPPAGE_BPS = 100         # 1% slippage allowance; 1-minute moves rarely reach it
 # Drought fallbacks (no trade yet): (first bar, dip bps, uptick required).
 FALLBACKS = ((360, 5, True), (720, 3, False), (1080, 0, False))
 
 
+class Lot:
+    """One filled buy: its quantity, fill price, cost, and age."""
+
+    __slots__ = ("lot_id", "lot_no", "qty", "entry_price", "entry_seq", "cost")
+
+    def __init__(self, lot_id, lot_no, qty, entry_price, entry_seq, cost):
+        self.lot_id = lot_id
+        self.lot_no = lot_no
+        self.qty = qty
+        self.entry_price = entry_price
+        self.entry_seq = entry_seq
+        self.cost = cost
+
+    def pnl_bps(self, state):
+        """This lot's unrealised PnL in bps at the latest close."""
+        if self.cost <= 0:
+            return 0
+        value = state.value(SYMBOL, self.qty)
+        return (value - self.cost) * 10_000 // self.cost
+
+
 class Bot:
-    """Keeps the close history and the open-position bookkeeping."""
+    """Keeps the close history and the open lots, tracked from fills."""
 
     def __init__(self):
         self.closes = []          # close prices, raw integer units, oldest first
-        self.n_lots = 0           # lots bought into the current position
-        self.entry_seq = None     # seq of the first buy of the current position
+        self.lots = []            # open lots, in buy order
+        self.pending_sells = {}   # client_id -> lot, for sells awaiting their fill
         self.buys_total = 0       # buys sent over the whole run
         self.last_buy_seq = -10**9
+        self.lot_counter = 0      # lot numbers within the current position
+        self.next_lot_id = 1
         self.reversal_bars = 0    # consecutive bars with a strong, confirmed downtrend
 
     def mean(self, n):
@@ -82,31 +112,68 @@ class Bot:
                     dip, need_uptick = fb_dip, fb_uptick
         return dip, need_uptick
 
-    def reconcile(self, state):
-        """Keep lot bookkeeping consistent with the real position.
+    def process_fills(self, batch):
+        """Fold this batch's fills into the lot book."""
+        for fill in batch.get("fills", []):
+            if fill.get("symbol") != SYMBOL:
+                continue
+            cid = fill.get("client_id")
+            if fill.get("status") != "filled":
+                # A rejected sell leaves its lot open.
+                if fill.get("side") == "sell":
+                    self.pending_sells.pop(cid, None)
+                continue
+            if fill.get("side") == "buy":
+                self.lot_counter += 1
+                lot = Lot(
+                    lot_id=self.next_lot_id,
+                    lot_no=self.lot_counter,
+                    qty=int(fill["qty"]),
+                    entry_price=int(fill["price"]),
+                    entry_seq=int(fill["decided_bar"]),
+                    cost=int(fill["notional_quote_units"]) + int(fill["fee_quote_units"]),
+                )
+                self.next_lot_id += 1
+                self.lots.append(lot)
+            elif fill.get("side") == "sell":
+                lot = self.pending_sells.pop(cid, None)
+                if lot is not None and lot in self.lots:
+                    self.lots.remove(lot)
 
-        A buy fills at the next bar's open; a sell can be rejected. If the
-        harness holds a position we forgot (or we remember one it sold),
-        rebuild the count from the position's value.
+    def reconcile(self, state):
+        """Keep the lot book consistent with the real position.
+
+        If the harness holds no position but lots are booked (a flatten at
+        the end, or a sell the fills did not report), drop them. If it holds
+        a position but no lot is booked, rebuild one lot from the position.
         """
         pos = state.positions.get(SYMBOL)
         if pos is None or pos.qty == 0:
-            self.n_lots = 0
-            self.entry_seq = None
+            self.lots = []
+            self.pending_sells = {}
+            self.lot_counter = 0
             self.reversal_bars = 0
             return pos
-        if self.n_lots == 0:
-            held = state.value(SYMBOL, pos.qty)
-            self.n_lots = max(1, held // LOT_NOTIONAL)
-            if self.entry_seq is None:
-                self.entry_seq = state.seq
+        if not self.lots and not self.pending_sells:
+            close = state.close(SYMBOL)
+            lot = Lot(
+                lot_id=self.next_lot_id,
+                lot_no=1,
+                qty=pos.qty,
+                entry_price=close if close is not None else 0,
+                entry_seq=state.seq,
+                cost=int(pos.cost),
+            )
+            self.next_lot_id += 1
+            self.lot_counter = 1
+            self.lots.append(lot)
         return pos
 
     def should_buy(self, state):
         """Entry decision on the current bar. Returns True when a lot may be bought."""
         if len(self.closes) < MEAN_SLOW:
             return False
-        if self.n_lots >= MAX_LOTS:
+        if len(self.lots) + len(self.pending_sells) >= MAX_LOTS:
             return False
         if state.seq - self.last_buy_seq < BUY_COOLDOWN:
             return False
@@ -126,31 +193,37 @@ class Bot:
             return False
         return True
 
-    def exit_reason(self, state, pos):
-        """Why the whole position should be sold now, or None to keep holding."""
-        if pos is None or pos.qty == 0:
-            return None
-        if self.entry_seq is None:
-            return None
-        held = state.value(SYMBOL, pos.qty)
-        if pos.cost <= 0:
-            return None
-        pnl_bps = (held - pos.cost) * 10_000 // pos.cost
-        if pnl_bps <= SL_BPS:
+    def lot_exit_reason(self, state, lot):
+        """Why this one lot should be sold now, or None to keep holding it."""
+        pnl = lot.pnl_bps(state)
+        if pnl <= SL_BPS:
             return "stop-loss"
-        if pnl_bps >= TP_BPS:
+        if pnl >= TP_BASE_BPS + TP_STEP_BPS * lot.lot_no:
             return "take-profit"
-        held_bars = state.seq - self.entry_seq
-        if held_bars >= TIME_EXIT_BARS:
+        if state.seq - lot.entry_seq >= TIME_EXIT_BARS:
             return "time-exit"
-        # Trend-reversal brake: a strong, confirmed downtrend. This is a
-        # disaster brake, not a routine exit: it only fires when the 60-bar
-        # mean sits well below the 120-bar mean, the close is below the
-        # 60-bar mean, and that state has persisted. A bare mean cross
-        # whipsaws in chop and locks in losses, so it must not exit alone.
-        if held_bars >= REVERSAL_MIN_HOLD and self.reversal_bars >= REVERSAL_CONFIRM_BARS:
-            return "trend-reversal"
         return None
+
+    def sell_order(self, lot):
+        """A sell for exactly this lot, tagged so its fill finds the lot back."""
+        cid = f"s{lot.lot_id}"
+        self.pending_sells[cid] = lot
+        return {
+            "side": "sell",
+            "symbol": SYMBOL,
+            "qty": lot.qty,
+            "max_slippage_bps": MAX_SLIPPAGE_BPS,
+            "client_id": cid,
+        }
+
+    def brake_on(self, state):
+        """True when the disaster brake fires: a strong, confirmed downtrend."""
+        if not self.lots:
+            return False
+        oldest = min(lot.entry_seq for lot in self.lots)
+        if state.seq - oldest < REVERSAL_MIN_HOLD:
+            return False
+        return self.reversal_bars >= REVERSAL_CONFIRM_BARS
 
     def on_batch(self, state, batch):
         """One reply per batch. Never raises: any surprise answers with no orders."""
@@ -161,6 +234,7 @@ class Bot:
             return []
 
     def _on_batch(self, state, batch):
+        self.process_fills(batch)
         if state.warming_up:
             bar = self._bar(batch)
             if bar is not None:
@@ -172,9 +246,9 @@ class Bot:
         self.closes.append(int(bar["c"]))
         pos = self.reconcile(state)
 
-        # Track the trend-reversal brake while holding: it counts only bars
-        # where the downtrend is strong (wide mean gap) and the close sits
-        # below the fast mean. A bare cross does not count.
+        # Track the brake while holding: it counts only bars where the
+        # downtrend is strong (wide mean gap) and the close sits below the
+        # fast mean. A bare cross does not count.
         if pos is not None and pos.qty > 0:
             mean_mid = self.mean(MEAN_MID)
             mean_slow = self.mean(MEAN_SLOW)
@@ -191,19 +265,24 @@ class Bot:
             else:
                 self.reversal_bars = 0
 
-        # Exits first: a position that must go is sold whole, never added to.
-        reason = self.exit_reason(state, pos)
-        if reason is not None:
-            print(f"seq {state.seq}: exit {reason} qty {pos.qty}", file=sys.stderr)
-            self.n_lots = 0
-            self.entry_seq = None
-            self.reversal_bars = 0
-            return [{
-                "side": "sell",
-                "symbol": SYMBOL,
-                "qty": pos.qty,
-                "max_slippage_bps": MAX_SLIPPAGE_BPS,
-            }]
+        orders = []
+
+        # Disaster brake first: sell every remaining lot at once.
+        if self.brake_on(state):
+            print(f"seq {state.seq}: brake, selling {len(self.lots)} lots", file=sys.stderr)
+            for lot in list(self.lots):
+                orders.append(self.sell_order(lot))
+            return orders
+
+        # Per-lot exits: each lot sells on its own take-profit, stop-loss,
+        # or time exit. A lot that must go is sold, never added to.
+        for lot in list(self.lots):
+            reason = self.lot_exit_reason(state, lot)
+            if reason is not None:
+                print(f"seq {state.seq}: exit {reason} lot {lot.lot_no} qty {lot.qty}", file=sys.stderr)
+                orders.append(self.sell_order(lot))
+        if orders:
+            return orders
 
         # Entry: one lot per decision, spaced out, capped.
         if self.should_buy(state):
@@ -215,12 +294,9 @@ class Bot:
                 spend = room
             if spend < USDC:
                 return []
-            self.n_lots += 1
             self.buys_total += 1
             self.last_buy_seq = state.seq
-            if self.entry_seq is None:
-                self.entry_seq = state.seq
-            print(f"seq {state.seq}: buy lot {self.n_lots} spend {spend}", file=sys.stderr)
+            print(f"seq {state.seq}: buy lot spend {spend}", file=sys.stderr)
             return [{
                 "side": "buy",
                 "symbol": SYMBOL,
