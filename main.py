@@ -10,9 +10,11 @@ Entry: close at least DIP_BPS below the trailing 13-bar mean, on an uptick,
 while the 60-bar mean is above the 120-bar mean (uptrend). Buys are spaced
 at least BUY_COOLDOWN bars apart, at most MAX_LOTS lots.
 
-Exits (sell everything): take-profit TP_BPS above the position's average
-cost, stop-loss SL_BPS below it, a trend reversal (60-bar mean crossing
-below the 120-bar mean), or a time exit after TIME_EXIT_BARS bars.
+Exits (sell everything): a wide +300 bps take-profit on the position's cost,
+a −200 bps stop-loss, a trailing stop (the close falling 150 bps below the
+highest close since entry, which locks in a run before a pullback gives it
+back), a confirmed trend reversal (60-bar mean below the 120-bar mean for 5
+bars running), or a 300-bar time exit.
 
 Drought fallbacks: if the bot has not traded at all yet, the entry is
 relaxed in layers as the window runs out, so it never finishes with zero
@@ -42,8 +44,10 @@ DIP_BPS = 8                    # buy when close is >= 8 bps below 13-bar mean
 MEAN_FAST = 13                 # dip reference window
 MEAN_MID = 60                  # trend filter, fast leg
 MEAN_SLOW = 120                # trend filter, slow leg
-TP_BPS = 120                   # take profit on position cost
+TP_BPS = 300                   # take profit on position cost (wide: let winners run)
 SL_BPS = -200                  # stop loss on position cost
+TRAIL_BPS = 150                # trailing stop: sell if close falls this far below the peak since entry
+REVERSAL_CONFIRM_BARS = 5      # bars the 60/120 cross must persist before it exits
 TIME_EXIT_BARS = 300           # longest hold, in bars
 REVERSAL_MIN_HOLD = 5          # bars before the trend-reversal exit may fire
 MAX_SLIPPAGE_BPS = 100         # 1% slippage allowance; 1-minute moves rarely reach it
@@ -60,6 +64,8 @@ class Bot:
         self.entry_seq = None     # seq of the first buy of the current position
         self.buys_total = 0       # buys sent over the whole run
         self.last_buy_seq = -10**9
+        self.peak = None          # highest close since entry (trailing-stop anchor)
+        self.reversal_bars = 0    # consecutive bars with 60-bar mean below 120-bar mean
 
     def mean(self, n):
         """Integer mean of the last n closes, or None when too few bars."""
@@ -88,6 +94,8 @@ class Bot:
         if pos is None or pos.qty == 0:
             self.n_lots = 0
             self.entry_seq = None
+            self.peak = None
+            self.reversal_bars = 0
             return pos
         if self.n_lots == 0:
             held = state.value(SYMBOL, pos.qty)
@@ -137,11 +145,18 @@ class Bot:
         held_bars = state.seq - self.entry_seq
         if held_bars >= TIME_EXIT_BARS:
             return "time-exit"
+        # Trailing stop: the close has fallen TRAIL_BPS below the peak since entry.
+        # This is the fast exit that locks in a run; it reacts to price, not to
+        # lagging means, so it sells before a pullback gives the profit back.
+        close = self.closes[-1]
+        if self.peak is not None and close * 10_000 <= self.peak * (10_000 - TRAIL_BPS):
+            return "trailing-stop"
         if held_bars >= REVERSAL_MIN_HOLD:
             mean_mid = self.mean(MEAN_MID)
             mean_slow = self.mean(MEAN_SLOW)
             if mean_mid is not None and mean_slow is not None and mean_mid < mean_slow:
-                return "trend-reversal"
+                if self.reversal_bars >= REVERSAL_CONFIRM_BARS:
+                    return "trend-reversal"
         return None
 
     def on_batch(self, state, batch):
@@ -164,12 +179,26 @@ class Bot:
         self.closes.append(int(bar["c"]))
         pos = self.reconcile(state)
 
+        # Track the trailing-stop anchor and the reversal confirmation while holding.
+        if pos is not None and pos.qty > 0:
+            close = self.closes[-1]
+            if self.peak is None or close > self.peak:
+                self.peak = close
+            mean_mid = self.mean(MEAN_MID)
+            mean_slow = self.mean(MEAN_SLOW)
+            if mean_mid is not None and mean_slow is not None and mean_mid < mean_slow:
+                self.reversal_bars += 1
+            else:
+                self.reversal_bars = 0
+
         # Exits first: a position that must go is sold whole, never added to.
         reason = self.exit_reason(state, pos)
         if reason is not None:
             print(f"seq {state.seq}: exit {reason} qty {pos.qty}", file=sys.stderr)
             self.n_lots = 0
             self.entry_seq = None
+            self.peak = None
+            self.reversal_bars = 0
             return [{
                 "side": "sell",
                 "symbol": SYMBOL,
