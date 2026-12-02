@@ -8,7 +8,7 @@ lots stay in the trend: a ladder, not an all-or-nothing exit. A full round
 trip pays about 26 bps in fees, slippage and price impact, so each lot's
 take-profit sits above that.
 
-Entry: close at least DIP_BPS below the trailing 13-bar mean, on an
+Entry: close at least 5 bps below the trailing 13-bar mean, on an
 uptick, while the 60-bar mean is above the 120-bar mean (uptrend). Buys
 are spaced at least BUY_COOLDOWN bars apart, at most MAX_LOTS lots.
 
@@ -46,7 +46,7 @@ USDC = 1_000_000  # quote units per USDC (capital quote_scale is 6)
 LOT_NOTIONAL = 105 * USDC      # $105 per lot
 MAX_LOTS = 9                   # at most $945 deployed, $55 cash buffer
 BUY_COOLDOWN = 3               # bars between buys
-DIP_BPS = 8                    # buy when close is >= 8 bps below 13-bar mean
+DIP_BPS = 5                    # buy when close is >= 5 bps below 13-bar mean
 MEAN_FAST = 13                 # dip reference window
 MEAN_MID = 60                  # trend filter, fast leg
 MEAN_SLOW = 120                # trend filter, slow leg
